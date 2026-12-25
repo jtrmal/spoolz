@@ -1,0 +1,188 @@
+name: spool submission
+
+# Turns an issue created with the "Spool Submission" form into a pull request.
+# If something is missing, the submitter gets a comment and can edit the issue.
+# Run it by hand (workflow_dispatch) to regenerate the pull request.
+#
+# Security: anybody can open an issue, so its text and photos are hostile input.
+#  * "generate" handles them, and has a read-only token.
+#  * "publish" can write, but only accepts new entry and photo files.
+#  * Never put issue text into ${{ }} inside a "run" script: that would execute it.
+#  * Nothing is published on the site until a person merges the pull request.
+
+on:
+  issues:
+    types: [opened, edited]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: spool-submission-${{ github.event.issue.number || inputs.issue }}
+
+env:
+  GH_REPO: ${{ github.repository }}
+  ISSUE: ${{ github.event.issue.number || inputs.issue }}
+  BRANCH: spool-issue-${{ github.event.issue.number || inputs.issue }}
+  OUT: /tmp/spool-out
+
+jobs:
+  generate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.state == 'open' &&
+       contains(github.event.issue.body, '### Empty spool weight (g)'))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      status: ${{ steps.generate.outputs.status }}
+    steps:
+      # Never overwrite a pull request somebody may already be reviewing.
+      - name: Check for an existing pull request
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh pr list --head "$BRANCH" --state all --json number --jq length)
+          if [ "$count" != 0 ] && [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            echo "Pull request for issue $ISSUE already exists, nothing to do."
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v6
+        if: steps.check.outputs.go
+        with:
+          ref: main
+          submodules: true
+          persist-credentials: false
+
+      - name: Download the issue
+        if: steps.check.outputs.go
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$OUT"
+          gh issue view "$ISSUE" --json number,title,body,createdAt > "$RUNNER_TEMP/issue.json"
+
+      - name: Generate the entry
+        id: generate
+        if: steps.check.outputs.go
+        run: |
+          python3 -m pip install --quiet --user --only-binary :all: pillow==11.3.0
+          status=0
+          python3 .github/scripts/spool_from_issue.py "$RUNNER_TEMP/issue.json" "$OUT" || status=$?
+          case "$status" in
+            0) echo "status=ok" >> "$GITHUB_OUTPUT" ;;
+            2) echo "status=invalid" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: Setup Hugo
+        if: steps.generate.outputs.status == 'ok'
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: 'latest'
+
+      # Pull requests opened with GITHUB_TOKEN do not start other workflows,
+      # so check here that the site still builds.
+      - name: Build
+        if: steps.generate.outputs.status == 'ok'
+        run: hugo --minify --destination "$RUNNER_TEMP/public"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.generate.outputs.status
+        with:
+          name: spool
+          path: /tmp/spool-out
+          retention-days: 7
+
+  publish:
+    needs: generate
+    if: needs.generate.outputs.status
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        if: needs.generate.outputs.status == 'ok'
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: spool
+          path: /tmp/spool-out
+
+      - name: Ask the submitter for a fix
+        if: needs.generate.outputs.status == 'invalid'
+        run: |
+          {
+            echo "Thank you for the submission! I could not process it automatically yet:"
+            echo
+            cat "$OUT/errors.md"
+            echo
+            echo "Please edit the issue (keep the headings as they are) and it will be processed again."
+          } > "$OUT/comment.md"
+          gh issue comment "$ISSUE" --edit-last --create-if-none --body-file "$OUT/comment.md"
+
+      - name: Accept only new entries and photos
+        if: needs.generate.outputs.status == 'ok'
+        run: |
+          allowed='^f (content/portfolio/spool-[a-z0-9-]+\.md|static/img/portfolio/spool_[a-z0-9_]+\.jpg)$'
+          find "$OUT/files" ! -type d -printf '%y %P\n' > "$RUNNER_TEMP/list"
+          if [ ! -s "$RUNNER_TEMP/list" ] || grep -Evq "$allowed" "$RUNNER_TEMP/list"; then
+            echo "Unexpected files:"; cat "$RUNNER_TEMP/list"; exit 1
+          fi
+          while read -r _ file; do
+            if [ -e "$file" ]; then echo "$file already exists"; exit 1; fi
+            cp "$OUT/files/$file" "$file"
+          done < "$RUNNER_TEMP/list"
+
+      - name: Open the pull request
+        if: needs.generate.outputs.status == 'ok'
+        run: |
+          title=$(jq -r .title "$OUT/result.json")
+          login=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq .user.login)
+          id=$(gh api "repos/$GH_REPO/issues/$ISSUE" --jq .user.id)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git add content/portfolio static/img/portfolio
+          git commit --author="$login <$id+$login@users.noreply.github.com>" \
+            -m "add $title (#$ISSUE)"
+          git push --force origin "$BRANCH"
+
+          {
+            echo "Generated from issue #$ISSUE, submitted by @$login."
+            if [ -s "$OUT/warnings.md" ]; then
+              echo
+              echo "**Please check:**"
+              echo
+              cat "$OUT/warnings.md"
+            fi
+            echo
+            echo "Compare the values with the photos before merging."
+            echo
+            echo "Closes #$ISSUE"
+          } > "$OUT/pr.md"
+          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = 0 ]; then
+            gh pr create --base main --head "$BRANCH" --title "add $title" --body-file "$OUT/pr.md"
+          else
+            gh pr edit "$BRANCH" --title "add $title" --body-file "$OUT/pr.md"
+          fi
