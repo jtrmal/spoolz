@@ -50,7 +50,7 @@ USUAL = {
     "advertised_weight": (100, 10000),
     "empty_weight": (20, 1000),
     "outer_diameter": (80, 400),
-    "height": (15, 200),
+    "height": (15, 120),
     "hole_diameter": (10, 120),
     "print_temp": (150, 450),
     "bed_temp": (0, 160),
@@ -124,7 +124,7 @@ def parse_number(text, units, minimum):
     """'200', '6,5 cm', '1 kg' -> float in the base unit, None if unclear."""
     text = unicodedata.normalize("NFKC", one_line(text)).lower()
     text = re.sub(r"\s*\([^()]*\)$", "", text)  # "1000 g (1 kg)"
-    text = re.sub(r"^(?:~|≈|ø|ca\b\.?|approx\b\.?)\s*", "", text)
+    text = re.sub(r"^(?:~|≈|ø|±|\+/?-|ca\b\.?|approx\b\.?)\s*", "", text)
     text = re.sub(r"(?<=\d) (?=\d{3}\b)", "", text)  # "1 000"
     m = re.fullmatch(r"(\d{1,5}(?:[.,]\d{1,3})?)\s*([a-z]*)\.?", text)
     if not m or m.group(2) not in units:
@@ -139,7 +139,9 @@ def parse_number(text, units, minimum):
 def parse_temps(text):
     """'200-240 °C' -> [200, 240], '60' -> [60], None if unclear."""
     text = one_line(text).replace("º", "°").replace("˚", "°").replace("−", "-")
+    text = text.replace("*", " ")  # "210*C"
     text = unicodedata.normalize("NFKC", text).lower().rstrip(". ")
+    text = re.sub(r"^(?:~|≈|ca\b\.?|approx\b\.?)\s*", "", text)
     text = re.sub(r"°|celsius|degrees?|\bdeg\b|(?<![a-z])c\b", " ", text)
     m = re.fullmatch(r"\s*(\d{1,3})\s*(?:(?:-|–|—|~|/|to)\s*(\d{1,3}))?\s*", text)
     if not m:
@@ -255,15 +257,22 @@ def build(issue):
         if numbers[key] is None:
             unit = "grams" if units is GRAMS else "millimetres"
             errors.append(
-                f"**{LABELS[key]}** should be a single number in {unit}, e.g. `{example}`."
+                f"**{LABELS[key]}** should be a single number in {unit}, e.g. `{example}`. "
+                "Anything else can go to the additional notes."
             )
 
-    for key, example in (("print_temp", "200-240"), ("bed_temp", "60-80")):
-        if key == "bed_temp" and form[key].strip(" .").lower() in ("", "-", "n/a", "na", "no", "none"):
-            warnings.append("Bed temperature was not provided.")
-            continue
+    for key, example in (("print_temp", "200-240"), ("bed_temp", "")):
         temps[key] = parse_temps(form[key])
-        if not temps[key]:
+        if temps[key]:
+            continue
+        if key == "bed_temp":  # optional, so leave it out rather than reject
+            del temps[key]
+            given = clean_name(form[key])
+            warnings.append(
+                f"Bed temperature was left out, the submitter wrote: {given}."
+                if given else "Bed temperature was not provided."
+            )
+        else:
             errors.append(
                 f"**{LABELS[key]}** should be a number or a range, e.g. `{example}`."
             )
@@ -298,6 +307,9 @@ def build(issue):
             warnings.append(f"{LABELS[key]}: unusual value {', '.join(map(fmt, values))}.")
     if numbers["hole_diameter"] >= numbers["outer_diameter"]:
         warnings.append("The hole is not smaller than the outside diameter.")
+
+    if numbers["height"] >= numbers["outer_diameter"]:
+        warnings.append("Height is not smaller than the outside diameter, are they swapped?")
 
     grams_total = numbers["advertised_weight"]
     weight = f"{fmt(grams_total / 1000)}kg" if grams_total >= 1000 and grams_total % 100 == 0 \
