@@ -2,7 +2,7 @@ name: spool submission
 
 # Turns an issue created with the "Spool Submission" form into a pull request.
 # If something is missing, the submitter gets a comment and can edit the issue.
-# Run it by hand (workflow_dispatch) to regenerate an open or closed pull request;
+# Run it by hand (workflow_dispatch) to regenerate the pull request of an open issue;
 # this discards commits added to its branch.
 #
 # Security: anybody can open an issue, so its text and photos are hostile input.
@@ -56,8 +56,10 @@ jobs:
           # Pull requests from forks may use the same branch name; ignore those.
           states=$(gh pr list --head "$BRANCH" --state all --limit 1000 \
             --json state,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .state')
-          if grep -qx MERGED <<< "$states"; then
-            echo "The entry for issue $ISSUE is already merged, nothing to do."
+          # The maintainer usually lands entries by hand and closes the issue.
+          issue_state=$(gh issue view "$ISSUE" --json state --jq .state)
+          if [ "$issue_state" != OPEN ] || grep -qx MERGED <<< "$states"; then
+            echo "Issue $ISSUE is closed or its entry is merged, nothing to do."
           elif [ -z "$states" ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             echo "go=true" >> "$GITHUB_OUTPUT"
           elif grep -qx OPEN <<< "$states"; then

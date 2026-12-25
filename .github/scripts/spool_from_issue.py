@@ -52,8 +52,8 @@ USUAL = {
     "outer_diameter": (80, 400),
     "height": (15, 120),
     "hole_diameter": (10, 120),
-    "print_temp": (150, 450),
-    "bed_temp": (0, 160),
+    "print_temp": (150, 350),
+    "bed_temp": (0, 120),
 }
 
 CONTENT = Path("content/portfolio")
@@ -308,6 +308,13 @@ def build(issue):
     if numbers["hole_diameter"] >= numbers["outer_diameter"]:
         warnings.append("The hole is not smaller than the outside diameter.")
 
+    if numbers["empty_weight"] >= numbers["advertised_weight"]:
+        warnings.append("The empty spool is not lighter than the filament: "
+                        "swapped, or weighed with filament?")
+    for key, limit in (("brand", MAX_NAME), ("filament", MAX_NAME), ("color", MAX_NAME),
+                       ("extra", MAX_NOTES)):
+        if len(IMAGE_MARKUP.sub("", form[key])) > limit:
+            warnings.append(f"{LABELS[key]}: the text was too long and was cut.")
     if numbers["height"] >= numbers["outer_diameter"]:
         warnings.append("Height is not smaller than the outside diameter, are they swapped?")
 
